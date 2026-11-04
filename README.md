@@ -1,0 +1,34 @@
+# prune
+
+Removes finished worktrees of a bare git repo whose worktrees sit beside it (`~/src/project/project.git` with
+`~/src/project/<tree>`), then cleans up local branches whose upstream is gone.
+
+```
+prune [DIR] [--repo BARE] [-n|--dry-run] [--include-open-prs]
+```
+
+Run it from the directory holding the bare repo, or from any of its worktrees. It acts by default;
+`--dry-run` prints the table and plan only.
+
+A worktree is removed when it is clean (no modified, untracked, or ignored `.env*` files) and either a
+merged PR's head contains its HEAD, the default branch contains it, or nothing is unpushed to its upstream.
+Clean, pushed trees with an open PR are kept unless `--include-open-prs` is passed. Everything else is kept,
+with the reason printed. A gone-upstream branch is deleted only if its tip is in the default branch or in a
+merged PR's head; otherwise only its upstream setting is cleared. Deleted tips are printed for
+`git branch <name> <sha>`. It never uses `--force` and never touches remote branches.
+
+Out of scope: the bare repo, the worktree named after the default branch, `~/.tool-a`, `~/.tool-b`,
+and `/private/tmp/claude-*`.
+
+## Install
+
+```
+uv tool install --editable ~/src/prune
+```
+
+## Develop
+
+```
+uv run python -m unittest discover tests
+uv run ruff check . && uv run ruff format --check . && uv run ty check
+```

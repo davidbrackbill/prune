@@ -1,0 +1,219 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import prune
+from prune import PR, BranchConfig, Facts, Git, Worktree
+
+DEFAULT_OID = "d" * 40
+HEAD = "a" * 40
+MERGED_HEAD = "b" * 40
+
+
+def ancestry(*pairs):
+    """is_ancestor stub: true only for the given (commit, descendant) pairs."""
+    return lambda a, b: (a, b) in pairs
+
+
+def facts(**kw):
+    wt = Worktree(Path("/r/tree"), head=HEAD, branch=kw.pop("branch", "dev/x"), locked=kw.pop("locked", False))
+    kw.setdefault("not_in_default", 2)
+    return Facts(wt, **kw)
+
+
+def classify(f, prs=(), pairs=(), include_open_prs=False, cwd="/elsewhere"):
+    return prune.classify(
+        f,
+        list(prs),
+        is_ancestor=ancestry(*pairs),
+        default_oid=DEFAULT_OID,
+        default="main",
+        include_open_prs=include_open_prs,
+        cwd=Path(cwd),
+    )
+
+
+MERGED = PR(7, "MERGED", MERGED_HEAD)
+OPEN = PR(8, "OPEN", "c" * 40)
+
+
+class ClassifyTest(unittest.TestCase):
+    def test_stale_first(self):
+        self.assertEqual(classify(facts(stale=True, dirty=3)).action, "stale")
+
+    def test_merged(self):
+        v = classify(facts(upstream="gone"), [MERGED], [(HEAD, MERGED_HEAD)])
+        self.assertEqual((v.action, v.reason), ("merged", "PR #7 merged and HEAD is in its head"))
+
+    def test_merged_pr_but_local_commits_beyond_it(self):
+        v = classify(facts(upstream="gone"), [MERGED])
+        self.assertEqual(v.action, "keep")
+        self.assertIn("beyond the merged PR head", v.reason)
+
+    def test_in_default_branch(self):
+        self.assertEqual(classify(facts(), pairs=[(HEAD, DEFAULT_OID)]).action, "default")
+
+    def test_no_changes_needs_an_upstream(self):
+        self.assertEqual(classify(facts(upstream="origin/dev/x", unpushed=0)).action, "nochanges")
+        self.assertEqual(classify(facts(upstream="none")).reason, "no upstream; 2 commit(s) not in origin/main")
+
+    def test_unpushed(self):
+        v = classify(facts(upstream="origin/dev/x", unpushed=3))
+        self.assertEqual((v.action, v.reason), ("keep", "3 commit(s) not pushed to origin/dev/x"))
+
+    def test_dirty_beats_merged(self):
+        v = classify(facts(dirty=2), [MERGED], [(HEAD, MERGED_HEAD)])
+        self.assertEqual((v.action, v.reason), ("keep", "dirty: 2 modified/untracked path(s)"))
+
+    def test_ignored_env_file_keeps(self):
+        v = classify(facts(env_files=[".env.local"]), pairs=[(HEAD, DEFAULT_OID)])
+        self.assertEqual((v.action, v.reason), ("keep", "holds ignored local config: .env.local"))
+
+    def test_locked_and_cwd_keep(self):
+        self.assertEqual(classify(facts(locked=True), pairs=[(HEAD, DEFAULT_OID)]).reason, "worktree is locked")
+        v = classify(facts(), pairs=[(HEAD, DEFAULT_OID)], cwd="/r/tree/sub")
+        self.assertEqual(v.reason, "current directory is inside it")
+
+    def test_open_pr_gate(self):
+        f = facts(upstream="origin/dev/x", unpushed=0)
+        v = classify(f, [OPEN])
+        self.assertEqual(v.action, "keep")
+        self.assertIn("open PR #8", v.reason)
+        self.assertEqual(classify(f, [OPEN], include_open_prs=True).action, "nochanges")
+
+    def test_detached(self):
+        v = classify(facts(branch=None))
+        self.assertEqual(v.reason, "detached HEAD with 2 commit(s) not in origin/main")
+        # a detached HEAD is never matched against PRs, even if one contains it
+        self.assertEqual(classify(facts(branch=None), [MERGED], [(HEAD, MERGED_HEAD)]).action, "keep")
+
+
+class BranchActionTest(unittest.TestCase):
+    def act(self, prs=(), pairs=()):
+        return prune.branch_action(
+            HEAD,
+            list(prs),
+            is_ancestor=ancestry(*pairs),
+            default_oid=DEFAULT_OID,
+            default="main",
+            not_in_default=lambda: 4,
+        )
+
+    def test_delete_when_in_default_or_merged_pr(self):
+        self.assertEqual(self.act(pairs=[(HEAD, DEFAULT_OID)]), ("delete", "tip is in origin/main"))
+        self.assertEqual(self.act([MERGED], [(HEAD, MERGED_HEAD)]), ("delete", "tip is in merged PR #7"))
+
+    def test_unset_otherwise(self):
+        self.assertEqual(self.act([MERGED, OPEN]), ("unset", "4 commit(s) not in origin/main"))
+        # an open PR containing the tip is not enough
+        self.assertEqual(self.act([OPEN], [(HEAD, OPEN.head_oid)])[0], "unset")
+
+
+class ParseTest(unittest.TestCase):
+    def test_worktrees(self):
+        porcelain = (
+            "worktree /r/repo.git\nbare\n\n"
+            "worktree /r/a\nHEAD 1111\nbranch refs/heads/dev/a\n\n"
+            "worktree /r/b\nHEAD 2222\ndetached\nlocked reason\n\n"
+            "worktree /r/c\nHEAD 3333\nbranch refs/heads/c\nprunable gitdir file points to non-existent location\n"
+        )
+        a, b, c = prune.parse_worktrees(porcelain)[1:]
+        self.assertEqual((a.path, a.head, a.branch), (Path("/r/a"), "1111", "dev/a"))
+        self.assertTrue(b.locked and b.branch is None)
+        self.assertTrue(c.prunable)
+
+    def test_status_counts_renames_once_and_splits_ignored(self):
+        z = " M a.go\0R  new.go\0old.go\0?? notes.txt\0!! .env\0!! bin/\0"
+        self.assertEqual(prune.parse_status(z), (3, [".env", "bin/"]))
+        self.assertEqual(prune.parse_status(""), (0, []))
+
+    def test_scope(self):
+        repo = Path("/r/project.git")
+        self.assertEqual(prune.scope_of(repo, repo, "main"), "bare")
+        self.assertEqual(prune.scope_of(Path("/r/main"), repo, "main"), "default")
+        self.assertEqual(prune.scope_of(Path("/r/feature"), repo, "main"), "in")
+        self.assertEqual(prune.scope_of(prune.HOME / ".tool-a/t", repo, "main"), "tool")
+        self.assertEqual(prune.scope_of(Path("/private/tmp/claude-501/x"), repo, "main"), "scratch")
+        self.assertEqual(prune.scope_of(Path("/other/x"), repo, "main"), "elsewhere")
+
+    def test_pr_name(self):
+        cfg = BranchConfig(
+            "main",
+            merge={"pr-412": "refs/heads/someone/fix", "dev/a": "refs/heads/main", "fork": "refs/heads/x"},
+            remote={"pr-412": "origin", "dev/a": "origin", "fork": "upstream"},
+        )
+        self.assertEqual(cfg.pr_name("pr-412"), "someone/fix")
+        self.assertEqual(cfg.pr_name("dev/a"), "dev/a")  # tracks the default branch: use the local name
+        self.assertEqual(cfg.pr_name("fork"), "fork")  # not on origin
+        self.assertEqual(cfg.pr_name("plain"), "plain")
+
+    def test_github_slug(self):
+        for url in [
+            "https://github.com/example/project.git",
+            "git@github.com:example/project",
+            "ssh://git@github.com/example/project/",
+        ]:
+            self.assertEqual(prune.github_slug(url), ("example", "project"), url)
+
+    def test_gql_query_escapes_names(self):
+        q = prune.gql_query("o", "r", ['we"ird'])
+        self.assertIn('headRefName:"we\\"ird"', q)
+
+
+def git(*args, cwd):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+class InventoryTest(unittest.TestCase):
+    """Runs real git against a throwaway bare repo with one worktree."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        env = {
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+        os.environ.update(env)
+        self.repo = root / "r.git"
+        git("init", "--bare", "-q", "-b", "main", str(self.repo), cwd=root)
+        git("worktree", "add", "-q", "--orphan", "-b", "feature", str(root / "feature"), cwd=self.repo)
+        self.tree = root / "feature"
+        (self.tree / ".gitignore").write_text(".env*\n")
+        git("add", ".gitignore", cwd=self.tree)
+        git("commit", "-q", "-m", "init", cwd=self.tree)
+        self.head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.tree, capture_output=True, text=True
+        ).stdout.strip()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def inv(self):
+        wt = Worktree(self.tree, head=self.head, branch="feature")
+        return prune.inventory(wt, Git(self.repo), self.head, BranchConfig("main"))
+
+    def test_clean_tree_without_upstream(self):
+        f = self.inv()
+        self.assertEqual((f.dirty, f.env_files, f.upstream, f.unpushed, f.not_in_default), (0, [], "none", None, 0))
+
+    def test_untracked_and_ignored_env(self):
+        (self.tree / "notes.txt").write_text("x")
+        (self.tree / ".env.local").write_text("SECRET=1")
+        f = self.inv()
+        self.assertEqual((f.dirty, f.env_files), (1, [".env.local"]))
+
+    def test_missing_directory_is_stale(self):
+        wt = Worktree(self.tree.parent / "gone", head=self.head, branch="x")
+        self.assertTrue(prune.inventory(wt, Git(self.repo), self.head, BranchConfig("main")).stale)
+
+
+if __name__ == "__main__":
+    unittest.main()
