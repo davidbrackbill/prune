@@ -210,6 +210,36 @@ class InventoryTest(unittest.TestCase):
         f = self.inv()
         self.assertEqual((f.dirty, f.env_files), (1, [".env.local"]))
 
+    def retire(self, head=None):
+        wt = Worktree(self.tree, head=head or self.head, branch="feature")
+        return prune.retire(wt, self.repo, self.tree.parent / prune.TRASH)
+
+    def worktree_paths(self):
+        return [w.path for w in prune.parse_worktrees(Git(self.repo)("worktree", "list", "--porcelain"))]
+
+    def test_retire_clean_tree_detaches_and_trashes_it(self):
+        (self.tree / ".env.ignored").write_text("x")
+        self.assertIsNone(self.retire())
+        self.assertFalse(self.tree.exists())
+        self.assertNotIn(self.tree.resolve(), [p.resolve() for p in self.worktree_paths()])
+        self.assertFalse((self.repo / "worktrees" / "feature").exists())
+        trashed = list((self.tree.parent / prune.TRASH).iterdir())
+        self.assertEqual(len(trashed), 1)
+        self.assertTrue((trashed[0] / ".gitignore").exists())
+        self.assertIsNotNone(prune.purge(self.tree.parent / prune.TRASH))
+
+    def test_retire_keeps_dirty_moved_and_locked_trees(self):
+        (self.tree / "notes.txt").write_text("x")
+        self.assertEqual(self.retire(), "has modified or untracked files")
+        (self.tree / "notes.txt").unlink()
+        self.assertEqual(self.retire(head="f" * 40), "HEAD moved since inventory")
+        git("worktree", "lock", str(self.tree), cwd=self.repo)
+        self.assertEqual(self.retire(), "worktree is locked")
+        self.assertTrue(self.tree.is_dir())
+
+    def test_purge_of_empty_trash_does_nothing(self):
+        self.assertIsNone(prune.purge(self.tree.parent / prune.TRASH))
+
     def test_missing_directory_is_stale(self):
         wt = Worktree(self.tree.parent / "gone", head=self.head, branch="x")
         self.assertTrue(prune.inventory(wt, Git(self.repo), self.head, BranchConfig("main")).stale)

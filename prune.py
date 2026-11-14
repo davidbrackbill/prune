@@ -12,8 +12,10 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -24,8 +26,10 @@ HOME = Path.home()
 TOOL_DIRS = (HOME / ".tool-a", HOME / ".tool-b")  # trees other tools own
 SCRATCH_PREFIXES = ("/private/tmp/claude-", "/tmp/claude-")  # trees other Claude sessions own
 GQL_CHUNK = 20  # branch names per GraphQL request; requests run in parallel
+INVENTORY_WORKERS = 4
 ENV_FILE = re.compile(r"(^|/)\.env")
 REMOVABLE = ("merged", "default", "nochanges")
+TRASH = ".prune-trash"
 
 
 class PruneError(Exception):
@@ -337,6 +341,45 @@ def branch_action(
     return "unset", f"{not_in_default()} commit(s) not in origin/{default}"
 
 
+# ---------------------------------------------------------------- removal
+
+
+def retire(wt: Worktree, repo: Path, trash: Path) -> str | None:
+    """Detach a clean worktree and rename it into TRASH. None on success, else why it was kept."""
+    tree = Git(wt.path)
+    admin = tree.try_("rev-parse", "--absolute-git-dir")
+    if not admin or Path(admin).resolve().parent != (repo / "worktrees").resolve():
+        return f"not a linked worktree of {repo}"
+    admin_dir = Path(admin).resolve()
+    if (admin_dir / "locked").exists():
+        return "worktree is locked"
+    if tree.try_("rev-parse", "HEAD") != wt.head:
+        return "HEAD moved since inventory"
+    st = tree.run("status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+    if st.returncode or st.stdout:
+        return "has modified or untracked files"
+    tree.run("fsmonitor--daemon", "stop")
+    trash.mkdir(exist_ok=True)
+    dest = trash / f"{wt.path.name}-{time.time_ns()}"
+    os.rename(wt.path, dest)
+    shutil.rmtree(admin_dir)
+    return None
+
+
+def purge(trash: Path) -> int | None:
+    """Delete everything in TRASH in a detached background process; its pid, or None if empty."""
+    if not trash.is_dir() or not any(trash.iterdir()):
+        return None
+    p = subprocess.Popen(
+        ["rm", "-rf", str(trash)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return p.pid
+
+
 # ---------------------------------------------------------------- output
 
 
@@ -387,7 +430,8 @@ def prune(args: argparse.Namespace) -> int:
         worktrees = parse_worktrees(repo("worktree", "list", "--porcelain"))
         scope = {wt.path: scope_of(wt.path, repo_path, default) for wt in worktrees}
         in_scope = [wt for wt in worktrees if scope[wt.path] == "in"]
-        facts = list(pool.map(lambda wt: inventory(wt, repo, default_oid, cfg), in_scope))
+        with ThreadPoolExecutor(max_workers=INVENTORY_WORKERS) as scan:
+            facts = list(scan.map(lambda wt: inventory(wt, repo, default_oid, cfg), in_scope))
 
         prs: dict[str, list[PR]] = {}
         for job in pr_jobs:
@@ -515,13 +559,17 @@ def prune(args: argparse.Namespace) -> int:
 
     # ---- apply
     print("\n== apply")
+    trash = parent / TRASH
     for f, v in zip(facts, verdicts, strict=True):
         if v.action in REMOVABLE:
-            r = repo.run("worktree", "remove", str(f.wt.path))  # never --force
-            if r.returncode == 0:
+            refused = retire(f.wt, repo_path, trash)
+            if refused is None:
                 print(f"  removed {f.wt.path}")
             else:
-                print(f"  kept {f.wt.path}: git refused: {' '.join(r.stderr.split())}")
+                print(f"  kept {f.wt.path}: {refused}")
+    pid = purge(trash)
+    if pid:
+        print(f"  deleting files in {trash} in the background (pid {pid})")
     if oos_prunable:
         print("  skipped git worktree prune (out-of-scope prunable entries exist)")
     else:
