@@ -160,6 +160,10 @@ class ParseTest(unittest.TestCase):
         ]:
             self.assertEqual(prune.github_slug(url), ("example", "project"), url)
 
+    def test_gc_flag(self):
+        self.assertFalse(prune.parse_args([]).gc)
+        self.assertTrue(prune.parse_args(["--gc"]).gc)
+
     def test_gql_query_escapes_names(self):
         q = prune.gql_query("o", "r", ['we"ird'])
         self.assertIn('headRefName:"we\\"ird"', q)

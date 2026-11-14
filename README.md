@@ -4,11 +4,11 @@ Removes finished worktrees of a bare git repo whose worktrees sit beside it (`~/
 `~/src/project/<tree>`), then cleans up local branches whose upstream is gone.
 
 ```
-prune [DIR] [--repo BARE] [-n|--dry-run] [--include-open-prs]
+prune [DIR] [--repo BARE] [-n|--dry-run] [--include-open-prs] [--gc]
 ```
 
 Run it from the directory holding the bare repo, or from any of its worktrees. It acts by default;
-`--dry-run` prints the table and plan only.
+`--dry-run` prints the table and plan only. `--gc` runs `git gc` on the bare repo after applying.
 
 A worktree is removed when it is clean (no modified, untracked, or ignored `.env*` files) and either a
 merged PR's head contains its HEAD, the default branch contains it, or nothing is unpushed to its upstream.

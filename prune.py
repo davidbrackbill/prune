@@ -554,6 +554,8 @@ def prune(args: argparse.Namespace) -> int:
         f"unset-upstream {acts['unset']}, skip (checked out) {acts['skip']}"
     )
     if args.dry_run:
+        if args.gc:
+            print(f"dry run: would run git gc in {repo_path}")
         print("dry run: nothing changed. Run without --dry-run to act.")
         return 0
 
@@ -593,6 +595,16 @@ def prune(args: argparse.Namespace) -> int:
     for line in repo("worktree", "list").splitlines():
         if line.startswith(f"{parent}/") and not line.startswith(f"{repo_path} "):
             print(line)
+
+    if args.gc:
+        print(f"\n== gc {repo_path}")
+        sys.stdout.flush()
+        t = time.monotonic()
+        r = subprocess.run(["git", "-C", str(repo_path), "gc"])
+        if r.returncode:
+            print(f"  git gc failed (exit {r.returncode})", file=sys.stderr)
+            return r.returncode
+        print(f"  done in {time.monotonic() - t:.0f}s")
     return 0
 
 
@@ -605,6 +617,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--repo", help="the bare repo, instead of finding it from DIR")
     p.add_argument("-n", "--dry-run", action="store_true", help="print the plan; change nothing")
     p.add_argument("--include-open-prs", action="store_true", help="also remove clean, pushed trees with an open PR")
+    p.add_argument("--gc", action="store_true", help="run git gc on the bare repo after applying")
     p.add_argument("--apply", action="store_true", help=argparse.SUPPRESS)  # old flag; acting is the default now
     args = p.parse_args(argv)
     if args.dir and not Path(args.dir).is_dir():
