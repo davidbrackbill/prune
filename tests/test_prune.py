@@ -175,6 +175,24 @@ def git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
+class SummaryLineTest(unittest.TestCase):
+    def test_counts_what_was_deleted_and_what_was_not(self):
+        line = prune.summary_line(done=True, trees=30, branches=5, removed=2, pruned=3, deleted=1, unset=0)
+        self.assertEqual(
+            line,
+            "== removed 2 worktree(s), pruned 3 stale, deleted 1 branch(es); "
+            "25 worktree(s) and 4 branch(es) don't apply",
+        )
+
+    def test_dry_run_says_would_and_mentions_unset_only_when_any(self):
+        line = prune.summary_line(done=False, trees=4, branches=3, removed=0, pruned=0, deleted=1, unset=1)
+        self.assertEqual(
+            line,
+            "== would remove 0 worktree(s), would prune 0 stale, would delete 1 branch(es), "
+            "would unset upstream on 1 branch(es); 4 worktree(s) and 1 branch(es) don't apply",
+        )
+
+
 class InventoryTest(unittest.TestCase):
     """Runs real git against a throwaway bare repo with one worktree."""
 

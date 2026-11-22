@@ -17,9 +17,13 @@ with the reason printed. A gone-upstream branch is deleted only if its tip is in
 merged PR's head; otherwise only its upstream setting is cleared. Deleted tips are printed for
 `git branch <name> <sha>`. It never uses `--force` and never touches remote branches.
 
+Output is one line per deletion (worktrees removed, stale entries pruned, branches deleted, with the tip
+SHA to restore from) and a closing summary line counting the worktrees and branches left alone. Kept
+trees are not listed or explained. Warnings still print when a planned removal is refused or fails.
+
 Checking a working tree for changes is the slow part on large repos, so it only happens for trees that
 would otherwise be removed. A tree kept because of its commits (unpushed work, no upstream, and so on)
-is not scanned: its DIRTY column shows `-` and its reason names the commits, even if it is also dirty.
+is not scanned at all, even if it is also dirty.
 
 Out of scope: the bare repo, the worktree named after the default branch, `~/.tool-a`, `~/.tool-b`,
 and `/private/tmp/claude-*`.

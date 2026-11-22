@@ -16,7 +16,6 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -400,17 +399,21 @@ def purge(trash: Path) -> int | None:
 # ---------------------------------------------------------------- output
 
 
-def print_table(rows: list[list[str]]) -> None:
-    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]) - 1)]
-    for r in rows:
-        print("  ".join([*(c.ljust(w) for c, w in zip(r, widths, strict=False)), r[-1]]))
-
-
-def pr_desc(prs: list[PR]) -> str:
-    return ",".join(f"{p.state.lower()}#{p.number}" for p in prs) or "-"
-
-
 # ---------------------------------------------------------------- main flow
+
+
+def summary_line(*, done: bool, trees: int, branches: int, removed: int, pruned: int, deleted: int, unset: int) -> str:
+    """One line: what was (or would be) deleted, and how many in-scope worktrees and gone-upstream branches were not."""
+    v = (
+        ("removed", "pruned", "deleted", "unset upstream on")
+        if done
+        else ("would remove", "would prune", "would delete", "would unset upstream on")
+    )
+    parts = [f"{v[0]} {removed} worktree(s)", f"{v[1]} {pruned} stale", f"{v[2]} {deleted} branch(es)"]
+    if unset:
+        parts.append(f"{v[3]} {unset} branch(es)")
+    rest = f"{trees - removed - pruned} worktree(s) and {branches - deleted - unset} branch(es) don't apply"
+    return f"== {', '.join(parts)}; {rest}"
 
 
 def prune(args: argparse.Namespace) -> int:
@@ -435,14 +438,12 @@ def prune(args: argparse.Namespace) -> int:
             for i in range(0, len(pr_names), GQL_CHUNK)
         ]
 
-        print(f"== fetch origin ({owner}/{name})")
         fetch = repo.run("fetch", "--prune", "--quiet", "origin")
         if fetch.returncode:
             raise PruneError(f"fetch failed: {fetch.stderr.strip()}")
         default_oid = repo.try_("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{default}^{{commit}}")
         if not default_oid:
             raise PruneError(f"origin/{default} not found")
-        print(f"== repo {repo_path}, default branch origin/{default}")
 
         worktrees = parse_worktrees(repo("worktree", "list", "--porcelain"))
         scope = {wt.path: scope_of(wt.path, repo_path, default) for wt in worktrees}
@@ -469,10 +470,8 @@ def prune(args: argparse.Namespace) -> int:
         for p in prs.get(n, [])
         if p.state == "MERGED" and repo.run("cat-file", "-e", f"{p.head_oid}^{{commit}}").returncode
     ]
-    if need:
-        print(f"== fetching {len(need)} merged PR head(s) missing locally")
-        if repo.run("fetch", "--quiet", "origin", *need).returncode:
-            print("warning: could not fetch some PR heads; those PRs will not count as merged", file=sys.stderr)
+    if need and repo.run("fetch", "--quiet", "origin", *need).returncode:
+        print("warning: could not fetch some PR heads; those PRs will not count as merged", file=sys.stderr)
 
     def prs_for(n: str | None) -> list[PR]:
         return prs.get(n, []) if n else []
@@ -498,60 +497,16 @@ def prune(args: argparse.Namespace) -> int:
     for i in candidates:
         verdicts[i] = verdict_of(facts[i])
 
-    # ---- table
-    print(f"\n== worktrees in scope ({len(in_scope)})")
-    rows = [["WORKTREE", "BRANCH", "HEAD", "DIRTY", "ENV", "UPSTREAM", "UNPUSHED", "NOT-IN-MAIN", "PRS", "CLASS"]]
-    for f, v in zip(facts, verdicts, strict=True):
-        rows.append(
-            [
-                str(f.wt.path.relative_to(parent)),
-                f.wt.branch or "(detached)",
-                f.wt.head[:10],
-                str(f.dirty) if f.scanned else "-",
-                "yes" if f.env_files else "-",
-                f.upstream,
-                "-" if f.unpushed is None else str(f.unpushed),
-                "-" if f.not_in_default is None else str(f.not_in_default),
-                pr_desc(prs_for(f.pr_name)),
-                v.action if v.action != "default" else "main",
-            ]
-        )
-    print_table(rows)
-    oos = Counter(s for s in scope.values() if s != "in")
-    print(
-        f"out of scope, untouched: bare repo, {oos['default']} {default} worktree, {oos['tool']} tool-managed "
-        f"(~/.tool-a), {oos['scratch']} /private/tmp/claude-*, {oos['elsewhere']} elsewhere"
-    )
-
-    # ---- plan
-    labels = {"merged": "merged", "default": f"in origin/{default}", "nochanges": "no changes"}
-    print("\n== plan")
-    for f, v in zip(facts, verdicts, strict=True):
-        if v.action == "stale":
-            print(f"  prune   {f.wt.path}  ({v.reason})")
-        elif v.action in REMOVABLE:
-            print(f"  remove  {f.wt.path}  ({labels[v.action]}: {v.reason})")
-    for f, v in zip(facts, verdicts, strict=True):
-        if v.action == "keep":
-            print(f"  keep    {f.wt.path}  ({v.reason})")
     oos_prunable = sum(1 for wt in worktrees if scope[wt.path] not in ("in", "bare") and wt.prunable)
-    if oos_prunable:
-        print(
-            f"  NOTE: {oos_prunable} out-of-scope worktree(s) are prunable; "
-            "skipping 'git worktree prune' since it is repo-wide"
-        )
 
     # A branch counts as checked out unless its worktree is planned for removal.
     leaving = {f.wt.path for f, v in zip(facts, verdicts, strict=True) if v.action != "keep"}
-    checked_out: dict[str, Path] = {}
-    leaving_branch: dict[str, Path] = {}
-    for wt in worktrees:
-        if wt.branch:
-            (leaving_branch if wt.path in leaving else checked_out)[wt.branch] = wt.path
+    checked_out = {wt.branch: wt.path for wt in worktrees if wt.branch and wt.path not in leaving}
 
-    print(f"\n== branches with a gone upstream ({len(gone)})")
-    plans = []
+    branch_plans = []  # (branch, tip, action, why) for gone-upstream branches that are not checked out
     for branch, sha in gone:
+        if branch in checked_out:
+            continue
         action, why = branch_action(
             sha,
             prs_for(cfg.pr_name(branch)),
@@ -560,25 +515,41 @@ def prune(args: argparse.Namespace) -> int:
             default=default,
             not_in_default=lambda sha=sha: repo.count(f"{default_oid}..{sha}"),
         )
-        plans.append((branch, sha, action))
-        if branch in checked_out:
-            print(f"  skip    {branch}  (checked out in {checked_out[branch]}; would {action}: {why})")
-            continue
-        print(f"  {'delete' if action == 'delete' else 'unset-upstream'}  {branch} {sha[:10]}  ({why})")
-        if action == "unset":
-            for commit in repo("log", "--oneline", "--no-decorate", "-n", "5", f"{default_oid}..{sha}").splitlines():
-                print(f"            {commit}")
-        if branch in leaving_branch:
-            print(f"            (after removing {leaving_branch[branch]})")
+        branch_plans.append((branch, sha, action, why))
 
-    n = Counter(v.action for v in verdicts)
-    acts = Counter("skip" if b in checked_out else a for b, _, a in plans)
-    print(
-        f"\n== summary: stale {n['stale']}, merged {n['merged']}, in origin/{default} {n['default']}, "
-        f"no changes {n['nochanges']}, keep {n['keep']}; gone-upstream branches: delete {acts['delete']}, "
-        f"unset-upstream {acts['unset']}, skip (checked out) {acts['skip']}"
+    labels = {"merged": "merged", "default": f"in origin/{default}", "nochanges": "no changes"}
+    pairs = list(zip(facts, verdicts, strict=True))
+    removals = [(f, v) for f, v in pairs if v.action in REMOVABLE]
+    stale = [(f, v) for f, v in pairs if v.action == "stale"]
+    prune_stale = bool(stale) and not oos_prunable  # `git worktree prune` is repo-wide
+    deletions = [(b, sha, why) for b, sha, a, why in branch_plans if a == "delete"]
+    unsets = [b for b, _, a, _ in branch_plans if a == "unset"]
+    skipped_prune = (
+        f"  NOTE: {oos_prunable} out-of-scope worktree(s) are prunable; skipped 'git worktree prune' (repo-wide)"
+        if stale and oos_prunable
+        else None
     )
+
     if args.dry_run:
+        for f, v in removals:
+            print(f"  would remove  {f.wt.path}  ({labels[v.action]}: {v.reason})")
+        for f, v in stale if prune_stale else []:
+            print(f"  would prune   {f.wt.path}  ({v.reason})")
+        for b, sha, why in deletions:
+            print(f"  would delete  {b} {sha[:10]}  ({why})")
+        if skipped_prune:
+            print(skipped_prune)
+        print(
+            summary_line(
+                done=False,
+                trees=len(in_scope),
+                branches=len(gone),
+                removed=len(removals),
+                pruned=len(stale) if prune_stale else 0,
+                deleted=len(deletions),
+                unset=len(unsets),
+            )
+        )
         if args.register:
             print(f"dry run: would register {repo_path} for git maintenance")
         if args.gc:
@@ -587,41 +558,56 @@ def prune(args: argparse.Namespace) -> int:
         return 0
 
     # ---- apply
-    print("\n== apply")
     trash = parent / TRASH
-    for f, v in zip(facts, verdicts, strict=True):
-        if v.action in REMOVABLE:
-            refused = retire(f.wt, repo_path, trash)
-            if refused is None:
-                print(f"  removed {f.wt.path}")
-            else:
-                print(f"  kept {f.wt.path}: {refused}")
-    pid = purge(trash)
-    if pid:
-        print(f"  deleting files in {trash} in the background (pid {pid})")
-    if oos_prunable:
-        print("  skipped git worktree prune (out-of-scope prunable entries exist)")
-    else:
-        r = repo.run("worktree", "prune", "--verbose")
-        sys.stdout.write(r.stdout + r.stderr)
+    removed = 0
+    for f, _ in removals:
+        refused = retire(f.wt, repo_path, trash)
+        if refused is None:
+            removed += 1
+            print(f"  removed  {f.wt.path}")
+        else:
+            print(f"  kept     {f.wt.path}: {refused}")
+    purge(trash)
+    if prune_stale:
+        r = repo.run("worktree", "prune")
+        if r.returncode:
+            print(f"  git worktree prune failed: {r.stderr.strip()}", file=sys.stderr)
+    elif skipped_prune:
+        print(skipped_prune)
 
-    now = {wt.branch: wt.path for wt in parse_worktrees(repo("worktree", "list", "--porcelain")) if wt.branch}
-    for branch, sha, action in plans:
-        if branch in now:
-            print(f"  skipped {branch} (checked out in {now[branch]})")
-        elif action == "delete":
+    after = parse_worktrees(repo("worktree", "list", "--porcelain"))
+    present = {wt.path for wt in after}
+    pruned = 0
+    for f, _ in stale:
+        if f.wt.path not in present:
+            pruned += 1
+            print(f"  pruned   {f.wt.path}")
+
+    checked_out_now = {wt.branch for wt in after if wt.branch}
+    deleted = unset = 0
+    for branch, sha, action, _ in branch_plans:
+        if branch in checked_out_now:
+            continue
+        if action == "delete":
             r = repo.run("branch", "-D", branch)
             if r.returncode == 0:
-                print(f"  deleted {branch} (tip {sha}; restore: git branch {branch} {sha})")
+                deleted += 1
+                print(f"  deleted  {branch} (tip {sha}; restore: git branch {branch} {sha})")
             else:
                 print(f"  failed to delete {branch}: {r.stderr.strip()}")
         elif repo.run("branch", "--unset-upstream", branch).returncode == 0:
-            print(f"  unset upstream of {branch} (tip {sha} kept)")
-
-    print()
-    for line in repo("worktree", "list").splitlines():
-        if line.startswith(f"{parent}/") and not line.startswith(f"{repo_path} "):
-            print(line)
+            unset += 1
+    print(
+        summary_line(
+            done=True,
+            trees=len(in_scope),
+            branches=len(gone),
+            removed=removed,
+            pruned=pruned,
+            deleted=deleted,
+            unset=unset,
+        )
+    )
 
     if args.register:
         print(f"\n== register {repo_path} for git maintenance")
