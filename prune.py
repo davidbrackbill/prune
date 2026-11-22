@@ -224,6 +224,7 @@ class Facts:
     wt: Worktree
     stale: bool = False
     error: str | None = None
+    scanned: bool = False  # whether dirty and env_files were measured (see scan_worktree)
     dirty: int = 0
     env_files: list[str] = field(default_factory=list)
     upstream: str = "none"  # upstream ref name, "none", or "gone"
@@ -232,18 +233,34 @@ class Facts:
     pr_name: str | None = None
 
 
+def scan_worktree(f: Facts) -> None:
+    """Measure dirty and env_files. This is the slow part: it walks the whole working tree.
+
+    Two cheap calls instead of `status --ignored`, which costs several times as much on a large
+    tree: --ignored defeats the untracked cache and fsmonitor shortcuts, while plain status uses them
+    and `ls-files --directory` lists ignored paths without descending into ignored directories.
+    """
+    tree = Git(f.wt.path)
+    st = tree.run("status", "--porcelain", "-z", "--untracked-files=normal")
+    if st.returncode:
+        f.error = f"git status failed: {(st.stderr.strip().splitlines() or [''])[0]}"
+        return
+    f.dirty, _ = parse_status(st.stdout)
+    ig = tree.run("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+    if ig.returncode:
+        f.error = f"git ls-files failed: {(ig.stderr.strip().splitlines() or [''])[0]}"
+        return
+    f.env_files = [p for p in ig.stdout.split("\0") if p and ENV_FILE.search(p)]
+    f.scanned = True
+
+
 def inventory(wt: Worktree, repo: Git, default_oid: str, cfg: BranchConfig) -> Facts:
+    """Commit-level facts only (cheap). The working tree is scanned later, and only if it could be removed."""
     f = Facts(wt)
     if wt.prunable or not wt.path.is_dir():
         f.stale = True
         return f
     tree = Git(wt.path)
-    st = tree.run("status", "--porcelain", "-z", "--untracked-files=normal", "--ignored")
-    if st.returncode:
-        f.error = f"git status failed: {(st.stderr.strip().splitlines() or [''])[0]}"
-        return f
-    f.dirty, ignored = parse_status(st.stdout)
-    f.env_files = [p for p in ignored if ENV_FILE.search(p)]
     f.not_in_default = repo.count(f"{default_oid}..{wt.head}")
     if wt.branch:
         up_oid = tree.try_("rev-parse", "--verify", "--quiet", "@{u}^{commit}")
@@ -460,8 +477,8 @@ def prune(args: argparse.Namespace) -> int:
     def prs_for(n: str | None) -> list[PR]:
         return prs.get(n, []) if n else []
 
-    verdicts = [
-        classify(
+    def verdict_of(f: Facts) -> Verdict:
+        return classify(
             f,
             prs_for(f.pr_name),
             is_ancestor=repo.is_ancestor,
@@ -470,8 +487,16 @@ def prune(args: argparse.Namespace) -> int:
             include_open_prs=args.include_open_prs,
             cwd=cwd,
         )
-        for f in facts
-    ]
+
+    # Classify on commit facts alone (an unscanned tree counts as clean). A tree kept for its commits,
+    # a lock or the cwd stays kept whatever its working tree holds, so only trees that look removable
+    # get the slow scan, and are then classified again with the result.
+    verdicts = [verdict_of(f) for f in facts]
+    candidates = [i for i, v in enumerate(verdicts) if v.action in REMOVABLE]
+    with ThreadPoolExecutor(max_workers=INVENTORY_WORKERS) as scan:
+        list(scan.map(scan_worktree, [facts[i] for i in candidates]))
+    for i in candidates:
+        verdicts[i] = verdict_of(facts[i])
 
     # ---- table
     print(f"\n== worktrees in scope ({len(in_scope)})")
@@ -482,7 +507,7 @@ def prune(args: argparse.Namespace) -> int:
                 str(f.wt.path.relative_to(parent)),
                 f.wt.branch or "(detached)",
                 f.wt.head[:10],
-                str(f.dirty),
+                str(f.dirty) if f.scanned else "-",
                 "yes" if f.env_files else "-",
                 f.upstream,
                 "-" if f.unpushed is None else str(f.unpushed),

@@ -202,9 +202,27 @@ class InventoryTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def inv(self):
+    def inv(self, scan=True):
         wt = Worktree(self.tree, head=self.head, branch="feature")
-        return prune.inventory(wt, Git(self.repo), self.head, BranchConfig("main"))
+        f = prune.inventory(wt, Git(self.repo), self.head, BranchConfig("main"))
+        if scan:
+            prune.scan_worktree(f)
+        return f
+
+    def test_inventory_alone_does_not_scan_the_working_tree(self):
+        (self.tree / "notes.txt").write_text("x")
+        (self.tree / ".env.local").write_text("SECRET=1")
+        f = self.inv(scan=False)
+        self.assertEqual((f.scanned, f.dirty, f.env_files), (False, 0, []))
+        prune.scan_worktree(f)
+        self.assertEqual((f.scanned, f.dirty, f.env_files), (True, 1, [".env.local"]))
+
+    def test_scan_failure_is_an_error_not_a_clean_tree(self):
+        f = self.inv(scan=False)
+        (self.tree / ".git").unlink()  # a linked worktree's .git is a file; without it git finds no repo
+        prune.scan_worktree(f)
+        self.assertFalse(f.scanned)
+        self.assertTrue(f.error)
 
     def test_clean_tree_without_upstream(self):
         f = self.inv()
@@ -215,6 +233,12 @@ class InventoryTest(unittest.TestCase):
         (self.tree / ".env.local").write_text("SECRET=1")
         f = self.inv()
         self.assertEqual((f.dirty, f.env_files), (1, [".env.local"]))
+
+    def test_ignored_env_in_subdirectory_is_found_and_not_dirty(self):
+        (self.tree / "app").mkdir()
+        (self.tree / "app" / ".env.production").write_text("SECRET=1")
+        f = self.inv()
+        self.assertEqual((f.dirty, f.env_files), (0, ["app/.env.production"]))
 
     def retire(self, head=None):
         wt = Worktree(self.tree, head=head or self.head, branch="feature")
