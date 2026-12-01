@@ -28,6 +28,8 @@ GQL_CHUNK = 20  # branch names per GraphQL request; requests run in parallel
 INVENTORY_WORKERS = 4
 ENV_FILE = re.compile(r"(^|/)\.env")
 REMOVABLE = ("merged", "default", "nochanges")
+PROMPTED = ("closed", "old")  # removed only when approved: --approve NAME, or y at the terminal prompt
+STALE_DAYS = 60
 TRASH = ".prune-trash"
 
 
@@ -229,6 +231,7 @@ class Facts:
     upstream: str = "none"  # upstream ref name, "none", or "gone"
     unpushed: int | None = None  # commits not on the upstream; None without one
     not_in_default: int | None = None
+    head_time: int | None = None  # HEAD commit time, epoch seconds
     pr_name: str | None = None
 
 
@@ -261,6 +264,7 @@ def inventory(wt: Worktree, repo: Git, default_oid: str, cfg: BranchConfig) -> F
         return f
     tree = Git(wt.path)
     f.not_in_default = repo.count(f"{default_oid}..{wt.head}")
+    f.head_time = int(repo("log", "-1", "--format=%ct", wt.head))
     if wt.branch:
         up_oid = tree.try_("rev-parse", "--verify", "--quiet", "@{u}^{commit}")
         if up_oid is not None:
@@ -277,7 +281,7 @@ def inventory(wt: Worktree, repo: Git, default_oid: str, cfg: BranchConfig) -> F
 
 @dataclass(frozen=True)
 class Verdict:
-    action: str  # stale, merged, default, nochanges or keep
+    action: str  # stale, merged, default, nochanges, closed, old or keep
     reason: str
 
 
@@ -290,6 +294,8 @@ def classify(
     default: str,
     include_open_prs: bool,
     cwd: Path,
+    stale_days: int = 0,
+    now: float = 0.0,
 ) -> Verdict:
     wt = f.wt
     if f.stale:
@@ -320,23 +326,32 @@ def classify(
     if verdict is None and f.unpushed == 0:
         verdict = Verdict("nochanges", f"nothing unpushed vs {f.upstream}")
 
+    age = int((now - f.head_time) // 86400) if f.head_time is not None else 0
+    old = bool(stale_days) and age >= stale_days
     if verdict:
         open_prs = [p for p in prs if p.state == "OPEN"]
-        if open_prs and not include_open_prs:
+        if open_prs and not include_open_prs and not old:
             nums = " ".join(f"#{p.number}" for p in open_prs)
             return keep(f"open PR {nums}, clean and pushed (pass --include-open-prs to remove)")
         return verdict
 
     n = f.not_in_default
     if not wt.branch:
-        return keep(f"detached HEAD with {n} commit(s) not in origin/{default}")
-    if merged:
-        return keep(f"HEAD has commits beyond the merged PR head ({n} not in origin/{default})")
-    if f.upstream == "none":
-        return keep(f"no upstream; {n} commit(s) not in origin/{default}")
-    if f.upstream == "gone":
-        return keep(f"upstream gone; {n} commit(s) not in origin/{default}")
-    return keep(f"{f.unpushed} commit(s) not pushed to {f.upstream}")
+        why = f"detached HEAD with {n} commit(s) not in origin/{default}"
+    elif merged:
+        why = f"HEAD has commits beyond the merged PR head ({n} not in origin/{default})"
+    elif f.upstream == "none":
+        why = f"no upstream; {n} commit(s) not in origin/{default}"
+    elif f.upstream == "gone":
+        why = f"upstream gone; {n} commit(s) not in origin/{default}"
+    else:
+        why = f"{f.unpushed} commit(s) not pushed to {f.upstream}"
+    if old:
+        return Verdict("old", f"no commits in {age} days; {why}")
+    latest = max(prs, key=lambda p: p.number, default=None)
+    if wt.branch and not merged and latest and latest.state == "CLOSED":
+        return Verdict("closed", f"PR #{latest.number} closed unmerged; {why}")
+    return keep(why)
 
 
 def branch_action(
@@ -416,6 +431,14 @@ def summary_line(*, done: bool, trees: int, branches: int, removed: int, pruned:
     return f"== {', '.join(parts)}; {rest}"
 
 
+def print_waiting(waiting: list[tuple[Facts, Verdict]]) -> None:
+    for f, v in waiting:
+        print(f"  needs approval  {f.wt.path}  ({v.action}: {v.reason})")
+    if waiting:
+        names = ",".join(f.wt.path.name for f, _ in waiting)
+        print(f"  approve with: prune --approve {names}")
+
+
 def prune(args: argparse.Namespace) -> int:
     start = Path(args.repo) if args.repo else find_repo(Path(args.dir or os.getcwd()))
     if Git(start).try_("rev-parse", "--is-bare-repository") != "true":
@@ -485,13 +508,15 @@ def prune(args: argparse.Namespace) -> int:
             default=default,
             include_open_prs=args.include_open_prs,
             cwd=cwd,
+            stale_days=args.stale_days,
+            now=time.time(),
         )
 
     # Classify on commit facts alone (an unscanned tree counts as clean). A tree kept for its commits,
     # a lock or the cwd stays kept whatever its working tree holds, so only trees that look removable
     # get the slow scan, and are then classified again with the result.
     verdicts = [verdict_of(f) for f in facts]
-    candidates = [i for i, v in enumerate(verdicts) if v.action in REMOVABLE]
+    candidates = [i for i, v in enumerate(verdicts) if v.action in REMOVABLE + PROMPTED]
     with ThreadPoolExecutor(max_workers=INVENTORY_WORKERS) as scan:
         list(scan.map(scan_worktree, [facts[i] for i in candidates]))
     for i in candidates:
@@ -499,8 +524,19 @@ def prune(args: argparse.Namespace) -> int:
 
     oos_prunable = sum(1 for wt in worktrees if scope[wt.path] not in ("in", "bare") and wt.prunable)
 
+    # Prompted trees (closed PR, inactive) leave only when approved: by --approve, or y at a terminal prompt.
+    asked = [(f, v) for f, v in zip(facts, verdicts, strict=True) if v.action in PROMPTED]
+    approved_names = {n for a in args.approve for n in a.split(",") if n}
+    approved = [(f, v) for f, v in asked if f.wt.path.name in approved_names]
+    if not args.dry_run and sys.stdin.isatty():
+        for f, v in asked:
+            if (f, v) not in approved and input(f"remove {f.wt.path.name} ({v.reason})? [y/N] ").strip().lower() == "y":
+                approved.append((f, v))
+    waiting = [(f, v) for f, v in asked if (f, v) not in approved]
+
     # A branch counts as checked out unless its worktree is planned for removal.
-    leaving = {f.wt.path for f, v in zip(facts, verdicts, strict=True) if v.action != "keep"}
+    leaving = {f.wt.path for f, v in zip(facts, verdicts, strict=True) if v.action in REMOVABLE}
+    leaving |= {f.wt.path for f, _ in approved}
     checked_out = {wt.branch: wt.path for wt in worktrees if wt.branch and wt.path not in leaving}
 
     branch_plans = []  # (branch, tip, action, why) for gone-upstream branches that are not checked out
@@ -519,7 +555,7 @@ def prune(args: argparse.Namespace) -> int:
 
     labels = {"merged": "merged", "default": f"in origin/{default}", "nochanges": "no changes"}
     pairs = list(zip(facts, verdicts, strict=True))
-    removals = [(f, v) for f, v in pairs if v.action in REMOVABLE]
+    removals = [(f, v) for f, v in pairs if v.action in REMOVABLE] + approved
     stale = [(f, v) for f, v in pairs if v.action == "stale"]
     prune_stale = bool(stale) and not oos_prunable  # `git worktree prune` is repo-wide
     deletions = [(b, sha, why) for b, sha, a, why in branch_plans if a == "delete"]
@@ -532,13 +568,14 @@ def prune(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         for f, v in removals:
-            print(f"  would remove  {f.wt.path}  ({labels[v.action]}: {v.reason})")
+            print(f"  would remove  {f.wt.path}  ({labels.get(v.action, v.action)}: {v.reason})")
         for f, v in stale if prune_stale else []:
             print(f"  would prune   {f.wt.path}  ({v.reason})")
         for b, sha, why in deletions:
             print(f"  would delete  {b} {sha[:10]}  ({why})")
         if skipped_prune:
             print(skipped_prune)
+        print_waiting(waiting)
         print(
             summary_line(
                 done=False,
@@ -560,11 +597,17 @@ def prune(args: argparse.Namespace) -> int:
     # ---- apply
     trash = parent / TRASH
     removed = 0
-    for f, _ in removals:
+    for f, v in removals:
         refused = retire(f.wt, repo_path, trash)
         if refused is None:
             removed += 1
             print(f"  removed  {f.wt.path}")
+            if v.action == "closed" and f.wt.branch:
+                r = repo.run("branch", "-D", f.wt.branch)
+                if r.returncode == 0:
+                    print(f"  deleted  {f.wt.branch} (tip {f.wt.head}; restore: git branch {f.wt.branch} {f.wt.head})")
+                else:
+                    print(f"  failed to delete {f.wt.branch}: {r.stderr.strip()}")
         else:
             print(f"  kept     {f.wt.path}: {refused}")
     purge(trash)
@@ -597,6 +640,7 @@ def prune(args: argparse.Namespace) -> int:
                 print(f"  failed to delete {branch}: {r.stderr.strip()}")
         elif repo.run("branch", "--unset-upstream", branch).returncode == 0:
             unset += 1
+    print_waiting(waiting)
     print(
         summary_line(
             done=True,
@@ -638,6 +682,22 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--repo", help="the bare repo, instead of finding it from DIR")
     p.add_argument("-n", "--dry-run", action="store_true", help="print the plan; change nothing")
     p.add_argument("--include-open-prs", action="store_true", help="also remove clean, pushed trees with an open PR")
+    p.add_argument(
+        "--stale-days",
+        type=int,
+        default=STALE_DAYS,
+        metavar="N",
+        help=f"trees with no commit in N days are removable (default {STALE_DAYS}; 0 disables). Clean, pushed ones go "
+        "without asking; the rest need approval",
+    )
+    p.add_argument(
+        "--approve",
+        action="append",
+        default=[],
+        metavar="NAMES",
+        help="comma-separated tree names to remove from the needs-approval list (closed-PR and stale trees); "
+        "at a terminal you are asked instead",
+    )
     p.add_argument("--register", action="store_true", help="register the bare repo for scheduled git maintenance")
     p.add_argument("--gc", action="store_true", help="run git gc on the bare repo after applying")
     p.add_argument("--apply", action="store_true", help=argparse.SUPPRESS)  # old flag; acting is the default now

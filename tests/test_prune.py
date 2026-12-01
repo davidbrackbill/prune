@@ -26,7 +26,11 @@ def facts(**kw):
     return Facts(wt, **kw)
 
 
-def classify(f, prs=(), pairs=(), include_open_prs=False, cwd="/elsewhere"):
+NOW = 1_000_000_000.0
+DAY = 86400
+
+
+def classify(f, prs=(), pairs=(), include_open_prs=False, cwd="/elsewhere", stale_days=0):
     return prune.classify(
         f,
         list(prs),
@@ -35,6 +39,8 @@ def classify(f, prs=(), pairs=(), include_open_prs=False, cwd="/elsewhere"):
         default="main",
         include_open_prs=include_open_prs,
         cwd=Path(cwd),
+        stale_days=stale_days,
+        now=NOW,
     )
 
 
@@ -91,6 +97,44 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(v.reason, "detached HEAD with 2 commit(s) not in origin/main")
         # a detached HEAD is never matched against PRs, even if one contains it
         self.assertEqual(classify(facts(branch=None), [MERGED], [(HEAD, MERGED_HEAD)]).action, "keep")
+
+
+CLOSED = PR(9, "CLOSED", "e" * 40)
+
+
+class ClosedAndOldTest(unittest.TestCase):
+    def test_closed_pr_with_unpushed_commits_is_prompted(self):
+        v = classify(facts(upstream="origin/dev/x", unpushed=3), [CLOSED])
+        self.assertEqual(v.action, "closed")
+        self.assertIn("PR #9 closed unmerged", v.reason)
+
+    def test_newest_pr_decides(self):
+        reopened = PR(10, "OPEN", "f" * 40)
+        self.assertEqual(classify(facts(upstream="origin/dev/x", unpushed=3), [CLOSED, reopened]).action, "keep")
+
+    def test_closed_pr_with_dirty_tree_is_kept(self):
+        self.assertEqual(classify(facts(dirty=1), [CLOSED]).action, "keep")
+
+    def test_old_with_unpushed_commits_is_prompted(self):
+        f = facts(upstream="none", head_time=int(NOW - 61 * DAY))
+        v = classify(f, stale_days=60)
+        self.assertEqual(v.action, "old")
+        self.assertIn("no commits in 61 days", v.reason)
+
+    def test_recent_or_disabled_is_kept(self):
+        f = facts(upstream="none", head_time=int(NOW - 59 * DAY))
+        self.assertEqual(classify(f, stale_days=60).action, "keep")
+        f = facts(upstream="none", head_time=int(NOW - 400 * DAY))
+        self.assertEqual(classify(f, stale_days=0).action, "keep")
+
+    def test_old_clean_pushed_tree_with_open_pr_is_removed(self):
+        f = facts(upstream="origin/dev/x", unpushed=0, head_time=int(NOW - 90 * DAY))
+        self.assertEqual(classify(f, [OPEN], stale_days=60).action, "nochanges")
+        recent = facts(upstream="origin/dev/x", unpushed=0, head_time=int(NOW - 5 * DAY))
+        self.assertEqual(classify(recent, [OPEN], stale_days=60).action, "keep")
+
+    def test_old_but_dirty_is_kept(self):
+        self.assertEqual(classify(facts(dirty=2, head_time=int(NOW - 90 * DAY)), stale_days=60).action, "keep")
 
 
 class BranchActionTest(unittest.TestCase):
