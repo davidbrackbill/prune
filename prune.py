@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -27,10 +28,11 @@ SCRATCH_PREFIXES = ("/private/tmp/claude-", "/tmp/claude-")  # trees other Claud
 GQL_CHUNK = 20  # branch names per GraphQL request; requests run in parallel
 INVENTORY_WORKERS = 4
 ENV_FILE = re.compile(r"(^|/)\.env")
-REMOVABLE = ("merged", "default", "nochanges")
-PROMPTED = ("closed", "old")  # removed only when approved: --approve NAME, or y at the terminal prompt
+REMOVABLE = ("merged", "default", "landed", "nochanges")
+PROMPTED = ("closed", "old", "wipe", "beyond")  # removed only when approved: --approve NAME, or y at the terminal prompt
 STALE_DAYS = 60
 TRASH = ".prune-trash"
+BACKUPS = ".prune-backups"
 
 
 class PruneError(Exception):
@@ -64,6 +66,11 @@ class Git:
 
     def is_ancestor(self, a: str, b: str) -> bool:
         return self.run("merge-base", "--is-ancestor", a, b).returncode == 0
+
+    def adds_nothing_to(self, base: str, head: str) -> bool:
+        """Whether merging head into base would leave base's tree unchanged: head's content already landed."""
+        merged = self.run("merge-tree", "--write-tree", base, head)
+        return merged.returncode == 0 and merged.stdout.split()[:1] == [self("rev-parse", f"{base}^{{tree}}")]
 
     def count(self, rev_range: str) -> int:
         return int(self("rev-list", "--count", rev_range))
@@ -231,6 +238,7 @@ class Facts:
     upstream: str = "none"  # upstream ref name, "none", or "gone"
     unpushed: int | None = None  # commits not on the upstream; None without one
     not_in_default: int | None = None
+    landed: bool = False  # commits ahead of the default branch whose content it already holds (squash merges)
     head_time: int | None = None  # HEAD commit time, epoch seconds
     pr_name: str | None = None
 
@@ -264,6 +272,7 @@ def inventory(wt: Worktree, repo: Git, default_oid: str, cfg: BranchConfig) -> F
         return f
     tree = Git(wt.path)
     f.not_in_default = repo.count(f"{default_oid}..{wt.head}")
+    f.landed = bool(f.not_in_default) and repo.adds_nothing_to(default_oid, wt.head)
     f.head_time = int(repo("log", "-1", "--format=%ct", wt.head))
     if wt.branch:
         up_oid = tree.try_("rev-parse", "--verify", "--quiet", "@{u}^{commit}")
@@ -311,6 +320,8 @@ def classify(
     if f.error:
         return keep(f.error)
     if f.dirty:
+        if not f.env_files and is_ancestor(wt.head, default_oid):
+            return Verdict("wipe", f"nothing committed beyond origin/{default}; {f.dirty} uncommitted path(s) get backed up, then discarded")
         return keep(f"dirty: {f.dirty} modified/untracked path(s)")
     if f.env_files:
         return keep(f"holds ignored local config: {' '.join(f.env_files)}")
@@ -323,6 +334,8 @@ def classify(
             verdict = Verdict("merged", f"PR #{pr.number} merged and HEAD is in its head")
     if verdict is None and is_ancestor(wt.head, default_oid):
         verdict = Verdict("default", f"HEAD is in origin/{default}")
+    if verdict is None and f.landed:
+        verdict = Verdict("landed", f"every change is already in origin/{default}")
     if verdict is None and f.unpushed == 0:
         verdict = Verdict("nochanges", f"nothing unpushed vs {f.upstream}")
 
@@ -348,6 +361,8 @@ def classify(
         why = f"{f.unpushed} commit(s) not pushed to {f.upstream}"
     if old:
         return Verdict("old", f"no commits in {age} days; {why}")
+    if merged:
+        return Verdict("beyond", why)
     latest = max(prs, key=lambda p: p.number, default=None)
     if wt.branch and not merged and latest and latest.state == "CLOSED":
         return Verdict("closed", f"PR #{latest.number} closed unmerged; {why}")
@@ -375,8 +390,24 @@ def branch_action(
 # ---------------------------------------------------------------- removal
 
 
-def retire(wt: Worktree, repo: Path, trash: Path) -> str | None:
-    """Detach a clean worktree and rename it into TRASH. None on success, else why it was kept."""
+def back_up(wt: Worktree, backups: Path) -> Path:
+    """Save a tree's uncommitted diff and untracked files under BACKUPS; the directory written."""
+    dest = backups / f"{wt.path.name}-{time.time_ns()}"
+    dest.mkdir(parents=True)
+    tree = Git(wt.path)
+    (dest / "changes.patch").write_text(tree.run("diff", "HEAD", "--binary").stdout)
+    untracked = [p for p in tree("ls-files", "-z", "--others", "--exclude-standard").split("\0") if p]
+    if untracked:
+        with tarfile.open(dest / "untracked.tar", "w") as tar:
+            for rel in untracked:
+                tar.add(wt.path / rel, arcname=rel, recursive=False)
+    return dest
+
+
+def retire(wt: Worktree, repo: Path, trash: Path, allow_dirty: bool = False) -> str | None:
+    """Detach a worktree and rename it into TRASH. None on success, else why it was kept.
+
+    A tree with uncommitted files is refused unless allow_dirty (its changes must be backed up first)."""
     tree = Git(wt.path)
     admin = tree.try_("rev-parse", "--absolute-git-dir")
     if not admin or Path(admin).resolve().parent != (repo / "worktrees").resolve():
@@ -387,7 +418,7 @@ def retire(wt: Worktree, repo: Path, trash: Path) -> str | None:
     if tree.try_("rev-parse", "HEAD") != wt.head:
         return "HEAD moved since inventory"
     st = tree.run("status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none")
-    if st.returncode or st.stdout:
+    if st.returncode or (st.stdout and not allow_dirty):
         return "has modified or untracked files"
     tree.run("fsmonitor--daemon", "stop")
     trash.mkdir(exist_ok=True)
@@ -553,7 +584,7 @@ def prune(args: argparse.Namespace) -> int:
         )
         branch_plans.append((branch, sha, action, why))
 
-    labels = {"merged": "merged", "default": f"in origin/{default}", "nochanges": "no changes"}
+    labels = {"merged": "merged", "default": f"in origin/{default}", "landed": "landed", "nochanges": "no changes"}
     pairs = list(zip(facts, verdicts, strict=True))
     removals = [(f, v) for f, v in pairs if v.action in REMOVABLE] + approved
     stale = [(f, v) for f, v in pairs if v.action == "stale"]
@@ -598,10 +629,12 @@ def prune(args: argparse.Namespace) -> int:
     trash = parent / TRASH
     removed = 0
     for f, v in removals:
-        refused = retire(f.wt, repo_path, trash)
+        wiping = v.action == "wipe"
+        backup = back_up(f.wt, parent / BACKUPS) if wiping else None
+        refused = retire(f.wt, repo_path, trash, allow_dirty=wiping)
         if refused is None:
             removed += 1
-            print(f"  removed  {f.wt.path}")
+            print(f"  removed  {f.wt.path}" + (f" (uncommitted changes saved in {backup})" if backup else ""))
             if v.action == "closed" and f.wt.branch:
                 r = repo.run("branch", "-D", f.wt.branch)
                 if r.returncode == 0:
@@ -695,7 +728,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="append",
         default=[],
         metavar="NAMES",
-        help="comma-separated tree names to remove from the needs-approval list (closed-PR and stale trees); "
+        help="comma-separated tree names to remove from the needs-approval list (closed-PR, stale and uncommitted-only trees); "
         "at a terminal you are asked instead",
     )
     p.add_argument("--register", action="store_true", help="register the bare repo for scheduled git maintenance")

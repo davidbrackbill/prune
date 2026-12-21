@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,7 +59,7 @@ class ClassifyTest(unittest.TestCase):
 
     def test_merged_pr_but_local_commits_beyond_it(self):
         v = classify(facts(upstream="gone"), [MERGED])
-        self.assertEqual(v.action, "keep")
+        self.assertEqual(v.action, "beyond")
         self.assertIn("beyond the merged PR head", v.reason)
 
     def test_in_default_branch(self):
@@ -71,6 +72,21 @@ class ClassifyTest(unittest.TestCase):
     def test_unpushed(self):
         v = classify(facts(upstream="origin/dev/x", unpushed=3))
         self.assertEqual((v.action, v.reason), ("keep", "3 commit(s) not pushed to origin/dev/x"))
+
+    def test_landed_commits_are_removable(self):
+        v = classify(facts(landed=True, unpushed=2))
+        self.assertEqual((v.action, v.reason), ("landed", "every change is already in origin/main"))
+
+    def test_dirty_tree_with_nothing_committed_beyond_default_is_offered_for_wiping(self):
+        v = classify(facts(dirty=3), pairs=[(HEAD, DEFAULT_OID)])
+        self.assertEqual(v.action, "wipe")
+        self.assertIn("3 uncommitted path(s)", v.reason)
+
+    def test_dirty_tree_with_local_env_files_is_not_wiped(self):
+        self.assertEqual(classify(facts(dirty=3, env_files=[".env"]), pairs=[(HEAD, DEFAULT_OID)]).action, "keep")
+
+    def test_dirty_tree_with_commits_beyond_default_is_kept(self):
+        self.assertEqual(classify(facts(dirty=3, landed=True)).action, "keep")
 
     def test_dirty_beats_merged(self):
         v = classify(facts(dirty=2), [MERGED], [(HEAD, MERGED_HEAD)])
@@ -328,6 +344,44 @@ class InventoryTest(unittest.TestCase):
         git("worktree", "lock", str(self.tree), cwd=self.repo)
         self.assertEqual(self.retire(), "worktree is locked")
         self.assertTrue(self.tree.is_dir())
+
+    def commit(self, name, text="x"):
+        (self.tree / name).write_text(text)
+        git("add", name, cwd=self.tree)
+        git("commit", "-q", "-m", name, cwd=self.tree)
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.tree, capture_output=True, text=True).stdout.strip()
+
+    def squash(self, tip):
+        return subprocess.run(
+            ["git", "commit-tree", f"{tip}^{{tree}}", "-p", self.head, "-m", "squash"],
+            cwd=self.repo, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def test_squash_merged_branch_adds_nothing_to_default(self):
+        self.commit("a.txt")
+        tip = self.commit("b.txt")
+        squash = self.squash(tip)
+        self.assertTrue(Git(self.repo).adds_nothing_to(squash, tip))
+        extra = self.commit("c.txt")
+        self.assertFalse(Git(self.repo).adds_nothing_to(squash, extra))
+
+    def test_inventory_marks_squash_merged_branch_as_landed(self):
+        tip = self.commit("a.txt")
+        squash = self.squash(tip)
+        wt = Worktree(self.tree, head=tip, branch="feature")
+        self.assertTrue(prune.inventory(wt, Git(self.repo), squash, BranchConfig("main")).landed)
+        self.assertFalse(prune.inventory(wt, Git(self.repo), tip, BranchConfig("main")).landed)
+
+    def test_wipe_backs_up_changes_then_retires_the_dirty_tree(self):
+        (self.tree / ".gitignore").write_text("changed\n")
+        (self.tree / "notes.txt").write_text("keep me")
+        wt = Worktree(self.tree, head=self.head, branch="feature")
+        backup = prune.back_up(wt, self.tree.parent / prune.BACKUPS)
+        self.assertIn("+changed", (backup / "changes.patch").read_text())
+        with tarfile.open(backup / "untracked.tar") as tar:
+            self.assertEqual(tar.extractfile("notes.txt").read(), b"keep me")
+        self.assertIsNone(prune.retire(wt, self.repo, self.tree.parent / prune.TRASH, allow_dirty=True))
+        self.assertFalse(self.tree.exists())
 
     def test_purge_of_empty_trash_does_nothing(self):
         self.assertIsNone(prune.purge(self.tree.parent / prune.TRASH))
