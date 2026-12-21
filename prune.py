@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -102,6 +103,13 @@ def lookup_prs(owner: str, name: str, branches: list[str]) -> dict[str, list[PR]
         b: [PR(n["number"], n["state"], n["headRefOid"]) for n in data[f"b{i}"]["nodes"] if not n["isCrossRepository"]]
         for i, b in enumerate(branches)
     }
+
+
+def lookup_commit_pr(owner: str, name: str, sha: str) -> int | None:
+    """Number of a merged PR that contains the commit, per GitHub; None if there is none or the lookup fails."""
+    r = run("gh", "api", f"repos/{owner}/{name}/commits/{sha}/pulls", "--jq", "[.[] | select(.merged_at != null) | .number] | first")
+    out = r.stdout.strip()
+    return int(out) if r.returncode == 0 and out.isdigit() else None
 
 
 # ---------------------------------------------------------------- repo discovery and config
@@ -241,9 +249,11 @@ class Facts:
     landed: bool = False  # commits ahead of the default branch whose content it already holds (squash merges)
     head_time: int | None = None  # HEAD commit time, epoch seconds
     pr_name: str | None = None
+    head_pr: int | None = None  # a merged PR that contains HEAD, found by commit
+    dirty_landed: bool = False  # tracked edits that origin/<default> already holds, and no untracked files
 
 
-def scan_worktree(f: Facts) -> None:
+def scan_worktree(f: Facts, default_oid: str | None = None) -> None:
     """Measure dirty and env_files. This is the slow part: it walks the whole working tree.
 
     Two cheap calls instead of `status --ignored`, which costs several times as much on a large
@@ -256,12 +266,29 @@ def scan_worktree(f: Facts) -> None:
         f.error = f"git status failed: {(st.stderr.strip().splitlines() or [''])[0]}"
         return
     f.dirty, _ = parse_status(st.stdout)
+    if f.dirty and default_oid and not any(e.startswith("??") for e in st.stdout.split("\0")):
+        f.dirty_landed = edits_already_in(tree, default_oid)
     ig = tree.run("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
     if ig.returncode:
         f.error = f"git ls-files failed: {(ig.stderr.strip().splitlines() or [''])[0]}"
         return
     f.env_files = [p for p in ig.stdout.split("\0") if p and ENV_FILE.search(p)]
     f.scanned = True
+
+
+def edits_already_in(tree: Git, default_oid: str) -> bool:
+    """Whether reverse-applying the tree's uncommitted diff to the default branch's tree succeeds: main holds the edits."""
+    diff = tree.run("diff", "HEAD", "--binary")
+    if diff.returncode or not diff.stdout:
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        read = subprocess.run(["git", "-C", str(tree.dir), "read-tree", default_oid], env=env, capture_output=True)
+        check = subprocess.run(
+            ["git", "-C", str(tree.dir), "apply", "--cached", "-R", "--check"],
+            input=diff.stdout, env=env, capture_output=True, text=True,
+        )
+    return read.returncode == 0 and check.returncode == 0
 
 
 def inventory(wt: Worktree, repo: Git, default_oid: str, cfg: BranchConfig) -> Facts:
@@ -301,7 +328,6 @@ def classify(
     is_ancestor: Callable[[str, str], bool],
     default_oid: str,
     default: str,
-    include_open_prs: bool,
     cwd: Path,
     stale_days: int = 0,
     now: float = 0.0,
@@ -319,19 +345,14 @@ def classify(
         return keep("current directory is inside it")
     if f.error:
         return keep(f.error)
-    if f.dirty:
-        if not f.env_files and is_ancestor(wt.head, default_oid):
-            return Verdict("wipe", f"nothing committed beyond origin/{default}; {f.dirty} uncommitted path(s) get backed up, then discarded")
-        return keep(f"dirty: {f.dirty} modified/untracked path(s)")
-    if f.env_files:
-        return keep(f"holds ignored local config: {' '.join(f.env_files)}")
-
     merged = [p for p in prs if p.state == "MERGED"]
     verdict = None
     if wt.branch:
         pr = next((p for p in merged if is_ancestor(wt.head, p.head_oid)), None)
         if pr:
             verdict = Verdict("merged", f"PR #{pr.number} merged and HEAD is in its head")
+    if verdict is None and f.head_pr:
+        verdict = Verdict("merged", f"HEAD is in merged PR #{f.head_pr}")
     if verdict is None and is_ancestor(wt.head, default_oid):
         verdict = Verdict("default", f"HEAD is in origin/{default}")
     if verdict is None and f.landed:
@@ -339,13 +360,21 @@ def classify(
     if verdict is None and f.unpushed == 0:
         verdict = Verdict("nochanges", f"nothing unpushed vs {f.upstream}")
 
+    if f.dirty:
+        dirty = keep(f"dirty: {f.dirty} modified/untracked path(s)")
+        if f.env_files:
+            return dirty
+        if is_ancestor(wt.head, default_oid):
+            return Verdict("wipe", f"nothing committed beyond origin/{default}; {f.dirty} uncommitted path(s) get backed up, then discarded")
+        if f.dirty_landed and (verdict or (wt.branch and merged)):
+            return Verdict("wipe", f"its {f.dirty} uncommitted path(s) are already in origin/{default}; they get backed up, then discarded")
+        return dirty
+    if f.env_files:
+        return keep(f"holds ignored local config: {' '.join(f.env_files)}")
+
     age = int((now - f.head_time) // 86400) if f.head_time is not None else 0
     old = bool(stale_days) and age >= stale_days
     if verdict:
-        open_prs = [p for p in prs if p.state == "OPEN"]
-        if open_prs and not include_open_prs and not old:
-            nums = " ".join(f"#{p.number}" for p in open_prs)
-            return keep(f"open PR {nums}, clean and pushed (pass --include-open-prs to remove)")
         return verdict
 
     n = f.not_in_default
@@ -509,6 +538,10 @@ def prune(args: argparse.Namespace) -> int:
         for job in pr_jobs:
             prs.update(job.result())
 
+        ahead = [f for f in facts if f.not_in_default]
+        for f, number in zip(ahead, pool.map(lambda f: lookup_commit_pr(owner, name, f.wt.head), ahead), strict=True):
+            f.head_pr = number
+
     gone = []
     refs = repo("for-each-ref", "--format=%(refname:lstrip=2)%09%(objectname)%09%(upstream:track)", "refs/heads")
     for line in refs.splitlines():
@@ -537,7 +570,6 @@ def prune(args: argparse.Namespace) -> int:
             is_ancestor=repo.is_ancestor,
             default_oid=default_oid,
             default=default,
-            include_open_prs=args.include_open_prs,
             cwd=cwd,
             stale_days=args.stale_days,
             now=time.time(),
@@ -549,7 +581,7 @@ def prune(args: argparse.Namespace) -> int:
     verdicts = [verdict_of(f) for f in facts]
     candidates = [i for i, v in enumerate(verdicts) if v.action in REMOVABLE + PROMPTED]
     with ThreadPoolExecutor(max_workers=INVENTORY_WORKERS) as scan:
-        list(scan.map(scan_worktree, [facts[i] for i in candidates]))
+        list(scan.map(lambda f: scan_worktree(f, default_oid), [facts[i] for i in candidates]))
     for i in candidates:
         verdicts[i] = verdict_of(facts[i])
 
@@ -714,7 +746,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("dir", nargs="?", help="a worktree, or the directory holding the bare repo (default: cwd)")
     p.add_argument("--repo", help="the bare repo, instead of finding it from DIR")
     p.add_argument("-n", "--dry-run", action="store_true", help="print the plan; change nothing")
-    p.add_argument("--include-open-prs", action="store_true", help="also remove clean, pushed trees with an open PR")
+    p.add_argument("--include-open-prs", action="store_true", help=argparse.SUPPRESS)  # old flag; open-PR trees go by default
     p.add_argument(
         "--stale-days",
         type=int,
