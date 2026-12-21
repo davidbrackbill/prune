@@ -361,7 +361,7 @@ def classify(
         why = f"{f.unpushed} commit(s) not pushed to {f.upstream}"
     if old:
         return Verdict("old", f"no commits in {age} days; {why}")
-    if merged:
+    if merged and wt.branch:
         return Verdict("beyond", why)
     latest = max(prs, key=lambda p: p.number, default=None)
     if wt.branch and not merged and latest and latest.state == "CLOSED":
