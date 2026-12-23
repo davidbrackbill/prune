@@ -392,3 +392,52 @@ fn single_remove_pushed_branch_preserves_remote() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn ordinary_clone_protects_primary_even_from_a_linked_worktree() -> Result<()> {
+    sandbox(|sh, wt| {
+        let root = sh.current_dir();
+        cmd!(sh, "git clone -q seed project").read()?;
+        sh.change_dir("project");
+        cmd!(sh, "git switch -qc feature").read()?;
+        cmd!(sh, "git config wt.prefix dev/").read()?;
+        let path = cmd!(sh, "{wt} add linked").read()?;
+        assert_eq!(PathBuf::from(path), root.join("linked"));
+        let plan = cmd!(sh, "{wt} prune -n").read()?;
+        assert!(plan.contains("linked") && !plan.contains("project"), "{plan}");
+        assert!(cmd!(sh, "{wt} rm").output().is_err());
+        sh.change_dir(root.join("linked"));
+        assert!(cmd!(sh, "{wt} rm feature").output().is_err());
+        cmd!(sh, "{wt} add another").read()?;
+        cmd!(sh, "{wt} prune").read()?;
+        assert!(!root.join("another").exists());
+        assert!(root.join("linked/file").exists());
+        assert!(root.join("project/file").exists());
+        cmd!(sh, "{wt} rm").read()?;
+        assert!(!root.join("linked").exists());
+        assert!(root.join("project/file").exists());
+        Ok(())
+    })
+}
+
+#[test]
+fn ordinary_clone_prune_from_subdirectory_and_explicit_repo() -> Result<()> {
+    sandbox(|sh, wt| {
+        let root = sh.current_dir();
+        cmd!(sh, "git clone -q seed project").read()?;
+        sh.create_dir("project/sub")?;
+        sh.change_dir("project/sub");
+        cmd!(sh, "{wt} add finished").read()?;
+        cmd!(sh, "{wt} add dirty").read()?;
+        sh.write_file(root.join("dirty/notes"), "save me")?;
+        cmd!(sh, "{wt} prune").read()?;
+        assert!(!root.join("finished").exists());
+        assert!(root.join("dirty/notes").exists());
+        sh.change_dir(&root);
+        cmd!(sh, "{wt} prune --repo project --approve dirty").read()?;
+        assert!(!sh.path_exists("dirty"));
+        assert!(sh.path_exists("project/.git"));
+        assert!(sh.read_dir(".prune-backups")?[0].join("untracked.tar").exists());
+        Ok(())
+    })
+}

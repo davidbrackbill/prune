@@ -92,13 +92,18 @@ fn main() -> Result<()> {
                 .filter(|p| p.to_string_lossy().ends_with(".git") || p.ends_with(".bare"))
                 .filter(|p| cmd!(sh, "git -C {p} rev-parse --is-bare-repository").read().is_ok_and(|v| v == "true"))
                 .collect();
-            ensure!(found.len() == 1, "expected one bare repo, found {}; use --repo", found.len());
+            ensure!(found.len() == 1, "expected a Git checkout or one bare repo, found {}; use --repo", found.len());
             found[0].clone()
         }
         .canonicalize()?;
     sh.change_dir(&repo);
-    ensure!(cmd!(sh, "git rev-parse --is-bare-repository").read()? == "true", "expected bare repo");
-    let root = repo.parent().context("no parent")?;
+    // Git lists the primary checkout first, or the bare directory for bare repositories.
+    let entries = cmd!(sh, "git worktree list --porcelain -z").read()?;
+    let primary = Path::new(
+        entries.split('\0').next().and_then(|s| s.strip_prefix("worktree ")).context("missing primary checkout")?,
+    );
+    sh.change_dir(primary);
+    let root = primary.parent().context("no parent")?;
     cmd!(sh, "git fetch --prune --quiet origin").read()?;
     let default = match cmd!(sh, "git symbolic-ref --quiet --short refs/remotes/origin/HEAD").read() {
         Ok(s) => s.trim_start_matches("origin/").to_owned(),
@@ -140,6 +145,7 @@ fn main() -> Result<()> {
     let mut trees = inventory(&sh, (!single).then_some((&default, &base)))?;
     trees.retain(|t| {
         t.path.starts_with(root)
+            && t.path != primary
             && t.path != root.join(&default)
             && ![".tool-a", ".tool-b"].iter().any(|d| t.path.starts_with(home.join(d)))
             && !["/tmp/claude-", "/private/tmp/claude-"].iter().any(|p| t.path.to_string_lossy().starts_with(p))
@@ -214,12 +220,8 @@ fn merged(sh: &Shell, tip: &str, prs: &[Value]) -> bool {
 
 fn github(sh: &Shell, branches: &mut HashMap<String, Branch>) -> Result<String> {
     let url = cmd!(sh, "git config remote.origin.url").read()?;
-    let slug = url
-        .split_once("github.com")
-        .context("expected GitHub origin")?
-        .1
-        .trim_matches(['/', ':'])
-        .trim_end_matches(".git");
+    let Some((_, remote)) = url.split_once("github.com") else { return Ok(String::new()) };
+    let slug = remote.trim_matches(['/', ':']).trim_end_matches(".git");
     let (owner, name) = slug.split_once('/').context("invalid GitHub origin")?;
     let mut missing = vec![];
     for batch in branches.values_mut().collect::<Vec<_>>().chunks_mut(20) {
@@ -356,8 +358,9 @@ fn remove(sh: &Shell, t: &Tree, action: &str) -> Result<()> {
     if action != "stale" {
         ensure!(cmd!(tree, "git rev-parse HEAD").read()? == t.head, "HEAD moved");
         let admin = PathBuf::from(cmd!(tree, "git rev-parse --absolute-git-dir").read()?).canonicalize()?;
+        let common = cmd!(sh, "git rev-parse --path-format=absolute --git-common-dir").read()?;
         ensure!(
-            admin.parent() == Some(&sh.current_dir().join("worktrees")) && !admin.join("locked").exists(),
+            admin.parent() == Some(&Path::new(&common).join("worktrees")) && !admin.join("locked").exists(),
             "invalid or locked worktree"
         );
         ensure!(
