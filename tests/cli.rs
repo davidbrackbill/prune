@@ -441,3 +441,56 @@ fn ordinary_clone_prune_from_subdirectory_and_explicit_repo() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn standalone_branches_with_and_without_live_upstreams() -> Result<()> {
+    sandbox(|sh, wt| {
+        cmd!(sh, "git clone -q seed project").read()?;
+        sh.change_dir("project");
+        cmd!(sh, "git branch ancestor").read()?;
+        cmd!(sh, "git switch -qc topic").read()?;
+        commit(sh, ".")?;
+        cmd!(sh, "git branch tracked").read()?;
+        cmd!(sh, "git push -qu origin tracked").read()?;
+        cmd!(sh, "git switch -q main").read()?;
+        sh.write_file("../seed/file", "edit\n")?;
+        cmd!(sh, "git -C ../seed commit -qam squash").read()?;
+        cmd!(sh, "git -C ../seed commit -q --allow-empty -m later").read()?;
+        cmd!(sh, "git switch -qc unique").read()?;
+        sh.write_file("file", "keep me\n")?;
+        cmd!(sh, "git commit -qam unique").read()?;
+        cmd!(sh, "git push -qu origin unique").read()?;
+        cmd!(sh, "git switch -q main").read()?;
+        let plan = cmd!(sh, "{wt} prune -n").read()?;
+        for name in ["ancestor", "topic", "tracked"] {
+            assert!(plan.contains(&format!("would delete  {name} ")), "{plan}");
+            cmd!(sh, "git show-ref --verify refs/heads/{name}").read()?;
+        }
+        cmd!(sh, "{wt} prune").read()?;
+        assert_eq!(cmd!(sh, "git branch --format=%(refname:short)").read()?, "main\nunique");
+        assert_eq!(cmd!(sh, "git config branch.unique.remote").read()?, "origin");
+        cmd!(sh, "git -C ../seed show-ref --verify refs/heads/tracked").read()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn standalone_squash_with_deleted_upstream_and_reverted_patch() -> Result<()> {
+    sandbox(|sh, wt| {
+        cmd!(sh, "{wt} add squash").read()?;
+        commit(sh, "squash")?;
+        let tip = cmd!(sh, "git -C squash rev-parse HEAD").read()?;
+        cmd!(sh, "git -C squash push -qu origin HEAD").read()?;
+        cmd!(sh, "git -C repo.git worktree remove ../squash").read()?;
+        cmd!(sh, "git -C seed branch -D dev/squash").read()?;
+        sh.write_file("seed/file", "edit\n")?;
+        cmd!(sh, "git -C seed commit -qam squash").read()?;
+        cmd!(sh, "{wt} prune").read()?;
+        assert!(cmd!(sh, "git -C repo.git branch --list dev/squash").read()?.is_empty());
+        cmd!(sh, "git -C repo.git branch reverted {tip}").read()?;
+        cmd!(sh, "git -C seed revert --no-edit HEAD").read()?;
+        cmd!(sh, "{wt} prune").read()?;
+        assert_eq!(cmd!(sh, "git -C repo.git rev-parse refs/heads/reverted").read()?, tip);
+        Ok(())
+    })
+}

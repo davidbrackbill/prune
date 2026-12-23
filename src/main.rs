@@ -19,7 +19,7 @@ enum Action {
     Add { name: String },
     /// Remove a safe worktree and its branch (defaults to current)
     Rm { name: Option<String> },
-    /// Clean finished worktrees and gone upstreams
+    /// Clean finished worktrees and integrated branches
     Prune(Options),
 }
 #[derive(Parser, Default)]
@@ -68,7 +68,7 @@ fn main() -> Result<()> {
         }
         let help = wt.stderr(std::process::Stdio::inherit()).output()?;
         let text = String::from_utf8(help.stdout)?;
-        let local = "Commands:\n  add     Create or resume a sibling worktree\n  rm      Remove a safe worktree and its branch\n  prune   Clean finished worktrees and gone upstreams";
+        let local = "Commands:\n  add     Create or resume a sibling worktree\n  rm      Remove a safe worktree and its branch\n  prune   Clean finished worktrees and integrated branches";
         print!("{}", text.replacen("Commands:", local, 1));
         io::stdout().flush()?;
         std::process::exit(help.status.code().unwrap_or(1));
@@ -209,11 +209,20 @@ struct Branch {
     tip: String,
     remote: String,
     gone: bool,
+    standalone: bool,
     prs: Vec<Value>,
 }
 fn contains(sh: &Shell, tip: &str, base: &str) -> bool {
     cmd!(sh, "git merge-base --is-ancestor {tip} {base}").ignore_stderr().read().is_ok()
 }
+// A squash merge is safe only if merging the tip now would leave origin's tree unchanged.
+fn adds_nothing(sh: &Shell, head: &str, base: &str) -> Result<bool> {
+    let Ok(tree) = cmd!(sh, "git merge-tree --write-tree {base} {head}").ignore_stderr().read() else {
+        return Ok(false);
+    };
+    Ok(tree == cmd!(sh, "git log -1 --format=%T {base}").read()?)
+}
+
 fn merged(sh: &Shell, tip: &str, prs: &[Value]) -> bool {
     prs.iter().any(|p| p["state"] == "MERGED" && p["headRefOid"].as_str().is_some_and(|oid| contains(sh, tip, oid)))
 }
@@ -224,7 +233,7 @@ fn github(sh: &Shell, branches: &mut HashMap<String, Branch>) -> Result<String> 
     let slug = remote.trim_matches(['/', ':']).trim_end_matches(".git");
     let (owner, name) = slug.split_once('/').context("invalid GitHub origin")?;
     let mut missing = vec![];
-    for batch in branches.values_mut().collect::<Vec<_>>().chunks_mut(20) {
+    for batch in branches.values_mut().filter(|b| !b.standalone || b.gone).collect::<Vec<_>>().chunks_mut(20) {
         let mut query = format!("query={{repository(owner:{},name:{}){{", json!(owner), json!(name));
         for (i, b) in batch.iter().enumerate() {
             query +=
@@ -303,10 +312,7 @@ fn decide(t: &Tree, base: &str, prs: &[Value], slug: &str, days: u64) -> Result<
         // A matching historical patch can have been reverted since. Check the current tree.
         _ => {
             let integrated = contains(&sh, head, base);
-            let landed = !integrated
-                && !pushed
-                && cmd!(sh, "git merge-tree --write-tree {base} {head}").ignore_stderr().read().ok()
-                    == Some(cmd!(sh, "git log -1 --format=%T {base}").read()?);
+            let landed = !integrated && !pushed && adds_nothing(&sh, head, base)?;
             (integrated, landed)
         }
     };
@@ -396,17 +402,19 @@ fn remove(sh: &Shell, t: &Tree, action: &str) -> Result<()> {
 
 fn clean(sh: &Shell, trees: &[Tree], default: &str, base: &str, opt: &Options, single: bool) -> Result<()> {
     let mut branches = HashMap::new();
-    let format = "--format=%(refname:lstrip=2)%09%(objectname)%09%(upstream)%09%(upstream:track)";
+    let format = "--format=%(refname:lstrip=2)%09%(objectname)%09%(upstream)%09%(upstream:track)%09%(if)%(worktreepath)%(then)checked%(end)";
     for line in cmd!(sh, "git for-each-ref {format} refs/heads").env("LC_ALL", "C").read()?.lines() {
         let fields: Vec<_> = line.split('\t').collect();
-        let [name, tip, up, track] = fields[..] else { bail!("invalid branch") };
-        if !trees.iter().any(|t| t.branch == name) && (single || track != "[gone]") {
+        let [name, tip, up, track, checkout] = fields[..] else { bail!("invalid branch") };
+        // Only consider branches that were already standalone at the start of this run.
+        let standalone = checkout.is_empty();
+        if !trees.iter().any(|t| t.branch == name) && (single || !standalone || name == default) {
             continue;
         }
         let remote = up.strip_prefix("refs/remotes/origin/").filter(|s| *s != default).unwrap_or(name);
         branches.insert(
             name.to_owned(),
-            Branch { remote: remote.into(), tip: tip.into(), gone: track == "[gone]", prs: vec![] },
+            Branch { remote: remote.into(), tip: tip.into(), gone: track == "[gone]", standalone, prs: vec![] },
         );
     }
     // A single removal often needs no network checks beyond the fetch.
@@ -462,24 +470,33 @@ fn clean(sh: &Shell, trees: &[Tree], default: &str, base: &str, opt: &Options, s
             delete.insert(&t.branch, &t.head);
         }
     }
-    let after =
-        if delete.is_empty() && (single || branches.values().all(|b| !b.gone)) { vec![] } else { inventory(sh, None)? };
+    let after = if delete.is_empty() && (single || branches.values().all(|b| !b.gone && !b.standalone)) {
+        vec![]
+    } else {
+        inventory(sh, None)?
+    };
     let mut changed = 0;
     for (name, b) in &branches {
         if name == default || after.iter().any(|t| t.branch == *name && !(opt.dry_run && leaving.contains(&&t.path))) {
             continue;
         }
         let explicit = delete.get(name);
-        if explicit.is_none() && (single || !b.gone) {
+        if explicit.is_none() && (single || (!b.gone && !b.standalone)) {
             continue;
         }
         let sha = explicit.copied().unwrap_or(&b.tip);
         ensure!(cmd!(sh, "git rev-parse refs/heads/{name}").read()? == *sha, "branch moved: {name}");
-        if explicit.is_some() || contains(sh, sha, base) || merged(sh, sha, &b.prs) {
+        if explicit.is_some()
+            || contains(sh, sha, base)
+            || merged(sh, sha, &b.prs)
+            || (b.standalone && adds_nothing(sh, sha, base)?)
+        {
             if !opt.dry_run {
                 cmd!(sh, "git branch -D -- {name}").read()?;
             }
             println!("{prefix}delete  {name} (tip {sha}; restore: git branch {name} {sha})");
+        } else if !b.gone {
+            continue;
         } else {
             if !opt.dry_run {
                 cmd!(sh, "git branch --unset-upstream -- {name}").read()?;
