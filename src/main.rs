@@ -147,7 +147,8 @@ fn main() -> Result<()> {
         t.path.starts_with(root)
             && t.path != primary
             && t.path != root.join(&default)
-            && ![".tool-a", ".tool-b"].iter().any(|d| t.path.starts_with(home.join(d)))
+            // Leave worktrees managed by tools in hidden home directories alone.
+            && !t.path.strip_prefix(&home).is_ok_and(|p| p.as_os_str().as_encoded_bytes().starts_with(b"."))
             && !["/tmp/claude-", "/private/tmp/claude-"].iter().any(|p| t.path.to_string_lossy().starts_with(p))
     });
     if let Action::Rm { name } = &action {

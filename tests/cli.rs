@@ -494,3 +494,14 @@ fn standalone_squash_with_deleted_upstream_and_reverted_patch() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn hidden_home_worktrees_are_not_standalone_branches() -> Result<()> {
+    sandbox(|sh, wt| {
+        cmd!(sh, "git -C repo.git worktree add -b managed ../.tool/managed main").read()?;
+        cmd!(sh, "{wt} prune").read()?;
+        assert!(sh.path_exists(".tool/managed/file"));
+        cmd!(sh, "git -C repo.git show-ref --verify refs/heads/managed").read()?;
+        Ok(())
+    })
+}
