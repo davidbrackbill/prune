@@ -216,12 +216,20 @@ struct Branch {
 fn contains(sh: &Shell, tip: &str, base: &str) -> bool {
     cmd!(sh, "git merge-base --is-ancestor {tip} {base}").ignore_stderr().read().is_ok()
 }
-// A squash merge is safe only if merging the tip now would leave origin's tree unchanged.
-fn adds_nothing(sh: &Shell, head: &str, base: &str) -> Result<bool> {
-    let Ok(tree) = cmd!(sh, "git merge-tree --write-tree {base} {head}").ignore_stderr().read() else {
-        return Ok(false);
-    };
-    Ok(tree == cmd!(sh, "git log -1 --format=%T {base}").read()?)
+fn squash_integrated(sh: &Shell, head: &str, base: &str) -> Result<bool> {
+    let merge = cmd!(sh, "git merge-tree --write-tree {base} {head}").ignore_status().output()?;
+    match merge.status.code() {
+        Some(0) => Ok(String::from_utf8(merge.stdout)?.trim() == cmd!(sh, "git log -1 --format=%T {base}").read()?),
+        // Later edits to the same files can conflict with a squash. Require the exact
+        // snapshot on the default branch since divergence. A clean merge that would
+        // reintroduce reverted changes never takes this path.
+        Some(1) => {
+            let tree = cmd!(sh, "git log -1 --format=%T {head}").read()?;
+            let history = cmd!(sh, "git log --first-parent --format=%T {head}..{base}").read()?;
+            Ok(history.lines().any(|oid| oid == tree))
+        }
+        _ => Ok(false),
+    }
 }
 
 fn merged(sh: &Shell, tip: &str, prs: &[Value]) -> bool {
@@ -313,7 +321,7 @@ fn decide(t: &Tree, base: &str, prs: &[Value], slug: &str, days: u64) -> Result<
         // A matching historical patch can have been reverted since. Check the current tree.
         _ => {
             let integrated = contains(&sh, head, base);
-            let landed = !integrated && !pushed && adds_nothing(&sh, head, base)?;
+            let landed = !integrated && !pushed && squash_integrated(&sh, head, base)?;
             (integrated, landed)
         }
     };
@@ -490,7 +498,7 @@ fn clean(sh: &Shell, trees: &[Tree], default: &str, base: &str, opt: &Options, s
         if explicit.is_some()
             || contains(sh, sha, base)
             || merged(sh, sha, &b.prs)
-            || (b.standalone && adds_nothing(sh, sha, base)?)
+            || (b.standalone && squash_integrated(sh, sha, base)?)
         {
             if !opt.dry_run {
                 cmd!(sh, "git branch -D -- {name}").read()?;

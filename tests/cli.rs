@@ -455,7 +455,8 @@ fn standalone_branches_with_and_without_live_upstreams() -> Result<()> {
         cmd!(sh, "git switch -q main").read()?;
         sh.write_file("../seed/file", "edit\n")?;
         cmd!(sh, "git -C ../seed commit -qam squash").read()?;
-        cmd!(sh, "git -C ../seed commit -q --allow-empty -m later").read()?;
+        sh.write_file("../seed/file", "later edit on main\n")?;
+        cmd!(sh, "git -C ../seed commit -qam later").read()?;
         cmd!(sh, "git switch -qc unique").read()?;
         sh.write_file("file", "keep me\n")?;
         cmd!(sh, "git commit -qam unique").read()?;
